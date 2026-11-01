@@ -1,5 +1,9 @@
 module.exports.init = function(){
     module.getUserId(function(userid){
+        // Which side of a deal was ours is read from market.owner/dealer;
+        // the room list below is only a fallback for entries without them.
+        module.exports.userId = userid;
+
         module.ajaxGet("https://screeps.com/api/user/rooms?id=" + userid, function(data, error){
             if (data && data.shards){
                 module.exports.shards = data.shards;
@@ -85,9 +89,15 @@ module.exports.observeTable = function(){
 }
 
 module.exports.annotateRows = function(){
-    var rows = document.querySelectorAll('mat-row.mat-row');
+    module.exports.addStyle();
+    module.exports.formatDetails();
+
+    var rows = document.querySelectorAll('app-market-table-history mat-row');
 
     for(var i = 0; i < rows.length; i++){
+        module.exports.formatNumberCell(rows[i].querySelector('.cdk-column-balance'));
+        module.exports.formatNumberCell(rows[i].querySelector('.cdk-column-change'));
+
         var descriptionCell = rows[i].querySelector('.cdk-column-description');
         if (!descriptionCell){
             continue;
@@ -95,10 +105,17 @@ module.exports.annotateRows = function(){
 
         var key = module.exports.rowKey(rows[i]);
         var historyObj = key && module.exports.entriesByKey[key];
-        var annotate = historyObj && (historyObj.type == "market.buy" || historyObj.type == "market.sell");
+        var annotate = historyObj && historyObj.market && (historyObj.type == "market.buy" || historyObj.type == "market.sell");
+
+        var shard = annotate && (historyObj.shard || "shard0");
+        var sides = annotate && module.exports.myRooms(historyObj.market, shard);
+        var worldSize = annotate && sides.dealer ? module.exports.getWorldSize(shard) : undefined;
+        // Redo the cell once we learn which room is ours or the world size
+        // arrives, not only when the row's entry changes.
+        var stamp = annotate && `${key}|${sides.mine || ''}|${worldSize || ''}`;
 
         if (descriptionCell.dataset.scKey){
-            if (annotate && descriptionCell.dataset.scKey === key){
+            if (annotate && descriptionCell.dataset.scKey === stamp){
                 continue; // already annotated for this entry
             }
             module.exports.restoreCell(descriptionCell);
@@ -108,51 +125,184 @@ module.exports.annotateRows = function(){
             continue;
         }
 
-        var shard = historyObj.shard || "shard0";
         var market = historyObj.market;
         var type = market.resourceType;
-        var roomName = market.roomName;
-        var targetRoomName = market.targetRoomName;
-        var transactionCost = module.exports.calcTransactionCost(market.amount, roomName, targetRoomName);
-        var targetRoomIsMine = false;
+        var sold = historyObj.type == "market.sell";
+        var price = Number(market.price).toLocaleString('en-US', {minimumFractionDigits: 3, maximumFractionDigits: 3});
 
-        var resourceIcon = `<a href="#!/market/all/${shard}/${type}">
-                                <img src="https://s3.amazonaws.com/static.screeps.com/upload/mineral-icons/${type}.png" style="margin-right:0">
-                            </a>`;
+        var resourceIcon = `<a href="#!/market/all/${shard}/${type}"><img src="https://s3.amazonaws.com/static.screeps.com/upload/mineral-icons/${type}.png" style="margin:0;vertical-align:middle"></a>`;
 
-        var resourceEnergy = `<a href="#!/market/all/${shard}/energy">
-                                <img src="https://s3.amazonaws.com/static.screeps.com/upload/mineral-icons/energy.png">
-                              </a>`;
+        var html = `<span class="${sold ? 'sc-sold' : 'sc-bought'}">${sold ? 'Sold' : 'Bought'}</span>
+            ${resourceIcon}
+            <b class="sc-qty">${Number(market.amount).toLocaleString('en-US')} ${module.exports.nameOf(type)}</b>
+            <span class="sc-price">@ ${price} Cr</span>`;
 
-        if (module.exports.shards[shard] && module.exports.shards[shard].includes(targetRoomName)){
-            let temp = roomName;
-            roomName = targetRoomName;
-            targetRoomName = temp;
-            targetRoomIsMine = true;
+        if (sides.mine){
+            html += ` <span class="sc-room">in <a href="#!/room/${shard}/${sides.mine}">${sides.mine}</a></span>`;
         }
 
-        var roomLink = `<a href="#!/room/${shard}/${roomName}">${roomName}</a>`;
-        var targetRoomLink = `<a href="#!/room/${shard}/${targetRoomName}">${targetRoomName}</a>`;
-        var infoCircle = '<div class="fa fa-question-circle" title=\'' + JSON.stringify(market) + '\'></div>'
-        var transactionCostHtml = `(<span style="color:#ff8f8f;margin-right:-12px">-${transactionCost} ${resourceEnergy}</span>)`
-        var html;
-
-        if (historyObj.type == "market.buy"){
-            if (targetRoomIsMine){
-                html = `${roomLink} bought ${market.amount}${resourceIcon} (${market.price}) from ${targetRoomLink} ${transactionCostHtml} ${infoCircle}`;
-            }else{
-                html = `${roomLink} bought ${market.amount}${resourceIcon} (${market.price}) from ${targetRoomLink} ${infoCircle}`;
-            }
-
-        }else{
-            if (targetRoomIsMine){
-                html = `${roomLink} sold ${market.amount}${resourceIcon} (${market.price}) to ${targetRoomLink} ${transactionCostHtml} ${infoCircle}`;
-            }else{
-                html = `${roomLink} sold ${market.amount}${resourceIcon} (${market.price}) to ${targetRoomLink} ${infoCircle}`;
-            }
+        // Transfer energy is paid by whoever called deal(), not the order owner.
+        if (sides.dealer){
+            var transactionCost = module.exports.calcTransactionCost(market.amount, market.roomName, market.targetRoomName, worldSize);
+            html += ` <span class="sc-cost" title="Transfer energy you paid">-${transactionCost.toLocaleString('en-US')}
+                <a href="#!/market/all/${shard}/energy"><img src="https://s3.amazonaws.com/static.screeps.com/upload/mineral-icons/energy.png" style="margin:0;vertical-align:middle"></a></span>`;
         }
 
-        module.exports.annotateCell(descriptionCell, key, html);
+        var title = `${sold ? 'To' : 'From'} ${sides.other || '?'}${market.npc ? ' (NPC)' : ''}`;
+
+        module.exports.annotateCell(descriptionCell, stamp, html, title);
+    }
+}
+
+// Which room was ours in this deal: the order owner's room is roomName, the
+// dealer's is targetRoomName. Falls back to the current room list when the
+// entry doesn't carry owner/dealer ids (that misses rooms lost since).
+module.exports.myRooms = function(market, shard){
+    var userId = module.exports.userId;
+
+    if (userId && market.owner === userId){
+        return {mine: market.roomName, other: market.targetRoomName, dealer: false};
+    }
+    if (userId && market.dealer === userId){
+        return {mine: market.targetRoomName, other: market.roomName, dealer: true};
+    }
+
+    var myRooms = (module.exports.shards && module.exports.shards[shard]) || [];
+    if (myRooms.includes(market.targetRoomName)){
+        return {mine: market.targetRoomName, other: market.roomName, dealer: true};
+    }
+    if (myRooms.includes(market.roomName)){
+        return {mine: market.roomName, other: market.targetRoomName, dealer: false};
+    }
+    return {mine: null, other: null, dealer: false};
+}
+
+module.exports.worldSizes = {};
+
+// Shard width, needed because transfer distance wraps at the world edge.
+// Fetched once per shard; rows re-render when it arrives.
+module.exports.getWorldSize = function(shard){
+    var sizes = module.exports.worldSizes;
+
+    if (sizes[shard] === undefined){
+        sizes[shard] = null; // pending
+        module.ajaxGet("https://screeps.com/api/game/world-size?shard=" + shard, function(data, error){
+            if (data && data.width){
+                sizes[shard] = data.width;
+                module.exports.annotateRows();
+            }else{
+                console.error("[Screeps-SC] market.history: world-size request failed.", data || error);
+            }
+        });
+    }
+
+    return sizes[shard] || undefined;
+}
+
+module.exports.nameOf = function(type){
+    var names = {
+        energy: 'Energy', power: 'Power', ops: 'Ops',
+        H: 'Hydrogen', O: 'Oxygen', U: 'Utrium', L: 'Lemergium', K: 'Keanium',
+        Z: 'Zynthium', X: 'Catalyst', G: 'Ghodium',
+        pixel: 'Pixel', cpuUnlock: 'CPU Unlock', accessKey: 'Access Key'
+    };
+
+    if (names[type]){
+        return names[type];
+    }
+    // Compounds keep their formula (OH, XGHO2…); commodities get title case.
+    if (/^[A-Z]/.test(type)){
+        return type;
+    }
+    return type.replace(/_/g, ' ').replace(/\b\w/g, function(c){ return c.toUpperCase(); });
+}
+
+module.exports.addStyle = function(){
+    if (document.getElementById('sc-history-style')){
+        return;
+    }
+    var style = document.createElement('style');
+    style.id = 'sc-history-style';
+    style.textContent = `
+        .sc-desc{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+        .sc-desc .sc-qty{font-weight:600;color:#e0e0e0}
+        .sc-desc .sc-sold{color:#79c879}
+        .sc-desc .sc-bought{color:#e07b7b}
+        .sc-desc .sc-price{opacity:.65;font-size:.92em}
+        .sc-desc .sc-room{opacity:.8}
+        .sc-desc .sc-cost{color:#ff8f8f}
+        .sc-desc .sc-room a{color:#8a9bff;text-decoration:none}
+        .sc-desc .sc-room a:hover{text-decoration:underline}
+    `;
+    (document.head || document.documentElement).appendChild(style);
+}
+
+// Balance/Change cells are bare text nodes that Angular keeps rewriting in
+// place, so the original is hidden via font-size:0 and a formatted span is
+// overlaid. rawText() reads only the original text node, never our span.
+module.exports.rawText = function(cell){
+    if (!cell){
+        return '';
+    }
+    return Array.from(cell.childNodes)
+        .filter(function(n){ return n.nodeType === 3; })
+        .map(function(n){ return n.textContent; })
+        .join('').trim();
+}
+
+module.exports.formatNumberCell = function(cell){
+    if (!cell){
+        return;
+    }
+    var raw = module.exports.rawText(cell);
+    var span = cell.querySelector('.sc-num');
+    if (!raw || isNaN(Number(raw))){
+        // Row reused for something we can't format: show the original again.
+        if (span){
+            span.remove();
+            cell.style.fontSize = '';
+            delete cell.dataset.scNum;
+        }
+        return;
+    }
+    if (cell.dataset.scNum === raw){
+        return;
+    }
+    if (!span){
+        span = document.createElement('span');
+        span.className = 'sc-num';
+        cell.appendChild(span);
+    }
+    span.style.fontSize = cell.dataset.scFs || (cell.dataset.scFs = getComputedStyle(cell).fontSize);
+    cell.style.fontSize = '0';
+    span.textContent = Math.round(Number(raw)).toLocaleString('en-US');
+    span.title = Number(raw).toLocaleString('en-US', {minimumFractionDigits: 3, maximumFractionDigits: 3}) + ' Cr (' +
+        Number(raw).toLocaleString('en-US', {notation: 'compact', maximumFractionDigits: 3}) + ')';
+    cell.dataset.scNum = raw;
+}
+
+// Expanded row details: <span class="_fail|_ok">-4816.000</span> <span>(10968725733.831)</span>
+// → "-4,816 (10,968,725,734)", exact values kept in the hover title.
+module.exports.formatDetails = function(){
+    var balances = document.querySelectorAll('app-market-transaction-details .balance');
+
+    for (var i = 0; i < balances.length; i++){
+        var spans = balances[i].querySelectorAll(':scope > span');
+
+        for (var j = 0; j < spans.length; j++){
+            var span = spans[j];
+            var isTotal = /^\s*\(/.test(span.textContent);
+            var raw = span.textContent.replace(/[(),\s]/g, '');
+
+            if (!/^-?\d+(\.\d+)?$/.test(raw) || span.dataset.scDone === raw){
+                continue;
+            }
+            span.title = Number(raw).toLocaleString('en-US', {minimumFractionDigits: 3, maximumFractionDigits: 3});
+            var text = Math.round(Number(raw)).toLocaleString('en-US');
+            span.textContent = isTotal ? `(${text})` : text;
+            span.style.marginLeft = isTotal ? '5px' : '';
+            span.dataset.scDone = span.textContent.replace(/[(),\s]/g, '');
+        }
     }
 }
 
@@ -179,6 +329,9 @@ module.exports.rowCellText = function(row, column, headerText){
         return null;
     }
     // Ignore our own injected markup, if any.
+    if (cell.querySelector('.sc-num')){
+        return module.exports.rawText(cell);
+    }
     var orig = cell.querySelector('.sc-orig');
     return (orig || cell).textContent.trim();
 }
@@ -196,7 +349,7 @@ module.exports.rowKey = function(row){
 // Hide Angular's original nodes instead of replacing them via innerHTML:
 // Angular keeps updating those nodes by reference when it reuses the row for
 // different data, so they must stay in the DOM to be restorable.
-module.exports.annotateCell = function(cell, key, html){
+module.exports.annotateCell = function(cell, key, html, title){
     var orig = document.createElement('span');
     orig.className = 'sc-orig';
     orig.style.display = 'none';
@@ -206,6 +359,11 @@ module.exports.annotateCell = function(cell, key, html){
     var desc = document.createElement('span');
     desc.className = 'sc-desc';
     desc.innerHTML = html;
+    desc.title = title || '';
+    // Following a link shouldn't also expand/collapse the row.
+    desc.querySelectorAll('a').forEach(function(a){
+        a.addEventListener('click', function(e){ e.stopPropagation(); });
+    });
     cell.appendChild(orig);
     cell.appendChild(desc);
     cell.dataset.scKey = key;
@@ -227,15 +385,15 @@ module.exports.restoreCell = function(cell){
 }
 
 /* taken from @screeps market */
-module.exports.calcTransactionCost = function (amount, roomName1, roomName2) {
+module.exports.calcTransactionCost = function (amount, roomName1, roomName2, worldSize) {
 
-    var distance = module.exports.calcRoomsDistance(roomName1, roomName2);
+    var distance = module.exports.calcRoomsDistance(roomName1, roomName2, worldSize);
 
     return Math.ceil(amount*(1-Math.exp(-distance/30)))
 }
 
 /* taken from @screeps utils */
-module.exports.calcRoomsDistance = function (room1, room2) {
+module.exports.calcRoomsDistance = function (room1, room2, worldSize) {
     var _exports$roomNameToXY = module.exports.roomNameToXY(room1);
 
     var _exports$roomNameToXY2 = module.exports._slicedToArray(_exports$roomNameToXY, 2);
@@ -250,10 +408,14 @@ module.exports.calcRoomsDistance = function (room1, room2) {
     var x2 = _exports$roomNameToXY4[0];
     var y2 = _exports$roomNameToXY4[1];
 
-    // Shards don't wrap around (unlike the single finite world this was
-    // originally written for), so no toroidal correction is needed here.
+    // Market transfers use the continuous distance, which wraps at the world
+    // edge (Game.map.getRoomLinearDistance(a, b, true)).
     var dx = Math.abs(x2 - x1);
     var dy = Math.abs(y2 - y1);
+    if (worldSize){
+        dx = Math.min(dx, worldSize - dx);
+        dy = Math.min(dy, worldSize - dy);
+    }
     return Math.max(dx, dy);
 }
 
