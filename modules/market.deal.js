@@ -22,6 +22,22 @@ module.exports.init = function(){
     };
     document.addEventListener('click', window.__scMarketDealClick, true);
 
+    // Show how much of the popup's resource the target room's terminal holds.
+    if (window.__scMarketDealInput){
+        document.removeEventListener('input', window.__scMarketDealInput, true);
+    }
+    window.__scMarketDealInput = function(e){
+        if (!e.target || !e.target.matches || !e.target.matches('app-dlg-resource-orders header .room input')){
+            return;
+        }
+        clearTimeout(module.exports.inputTimer);
+        module.exports.inputTimer = setTimeout(function(){
+            module.exports.inputTimer = null;
+            module.exports.updateTerminalAmount();
+        }, 400);
+    };
+    document.addEventListener('input', window.__scMarketDealInput, true);
+
     // The popup re-renders its rows on sort, refresh and shard switch, so
     // keep decorating whatever is currently in the DOM. Only do work while
     // the popup is actually open.
@@ -104,6 +120,120 @@ module.exports.decorate = function(){
             row.appendChild(cell);
         }
     }
+
+    // Covers the popup being re-rendered (shard/resource switch) while a
+    // room is already typed in. No-op when nothing changed. Skipped while
+    // the user is still typing so a half-typed room isn't fetched.
+    if (!module.exports.inputTimer){
+        module.exports.updateTerminalAmount();
+    }
+}
+
+module.exports.getResource = function(dialog){
+    var img = dialog.querySelector('.img[class*="market-resource--"]');
+    var match = img ? /market-resource--(\S+)/.exec(img.className) : null;
+    if (match){
+        return match[1];
+    }
+    match = /#!\/market\/[^/]+\/shard\d+\/([^/?]+)/.exec(window.location.href);
+    return match ? match[1] : undefined;
+}
+
+module.exports.terminalCache = {};
+
+// Fetches the terminal store of a room, cached for a few seconds so typing,
+// re-renders and resource switches don't spam the API.
+module.exports.fetchTerminal = function(room, shard, cb){
+    var key = shard + '/' + room;
+    var cached = module.exports.terminalCache[key];
+    if (cached && Date.now() - cached.time < 10000){
+        cb(cached.store);
+        return;
+    }
+
+    module.ajaxGet(`https://screeps.com/api/game/room-objects?room=${room}&shard=${shard}`, function(data, error){
+        if (!data || !data.objects){
+            cb(undefined, error || 'request failed');
+            return;
+        }
+        var terminal = data.objects.find(function(o){ return o.type === 'terminal'; });
+        var store = terminal ? (terminal.store || {}) : null;
+        module.exports.terminalCache[key] = {time: Date.now(), store: store};
+        cb(store);
+    });
+}
+
+module.exports.updateTerminalAmount = function(force){
+    var dialog = document.querySelector('app-dlg-resource-orders');
+    var roomBox = dialog ? dialog.querySelector('header .room') : null;
+    var input = roomBox ? roomBox.querySelector('input') : null;
+
+    if (!input){
+        return;
+    }
+
+    var label = roomBox.querySelector('.sc-terminal-amount');
+    if (!label){
+        label = document.createElement('span');
+        label.className = 'sc-terminal-amount';
+        label.style.cssText = 'margin-left:10px;color:#999;font-size:13px;white-space:nowrap;';
+        roomBox.appendChild(label);
+    }
+
+    var room = input.value.trim().toUpperCase();
+    var shard = module.exports.getShard(dialog);
+    var resource = module.exports.getResource(dialog);
+    var key = `${shard}/${room}/${resource}`;
+
+    if (!force && label.dataset.key === key){
+        return;
+    }
+    label.dataset.key = key;
+
+    if (!room || !/^[WE]\d+[NS]\d+$/.test(room) || !shard || !resource){
+        label.textContent = '';
+        return;
+    }
+
+    if (force){
+        delete module.exports.terminalCache[shard + '/' + room];
+    }
+
+    label.textContent = 'Terminal: …';
+    label.style.color = '#999';
+
+    module.exports.fetchTerminal(room, shard, function(store, error){
+        // The input may have changed while the request was in flight.
+        if (label.dataset.key !== key){
+            return;
+        }
+        if (store === undefined){
+            label.textContent = 'Terminal: error';
+            label.style.color = '#c66';
+            // Retry later. Not immediately: decorate() runs on every DOM
+            // mutation and would hammer a failing endpoint.
+            setTimeout(function(){
+                if (label.dataset.key === key){
+                    delete label.dataset.key;
+                    module.exports.updateTerminalAmount();
+                }
+            }, 10000);
+            return;
+        }
+        if (store === null){
+            label.textContent = 'No terminal';
+            label.style.color = '#c66';
+            return;
+        }
+
+        var fmt = new Intl.NumberFormat('en-US');
+        var text = `Terminal: ${fmt.format(store[resource] || 0)} ${resource}`;
+        if (resource !== 'energy'){
+            text += ` · ${fmt.format(store.energy || 0)} energy`;
+        }
+        label.textContent = text;
+        label.style.color = '#ccc';
+    });
 }
 
 module.exports.getColumnIndex = function(table, title){
@@ -237,6 +367,11 @@ module.exports.onDealClick = function(btn){
         btn.title = failed ? '' : 'Command accepted. Check the in-game console for the deal result.';
         if (failed){
             console.error('[Screeps-SC] market.deal: console command failed', error || data);
+        }else{
+            // The deal resolves a tick or two later; refresh the terminal
+            // amount twice so slow shards don't leave a stale value cached.
+            setTimeout(function(){ module.exports.updateTerminalAmount(true); }, 6000);
+            setTimeout(function(){ module.exports.updateTerminalAmount(true); }, 15000);
         }
         setTimeout(function(){
             btn.disabled = false;
