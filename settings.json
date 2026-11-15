@@ -61,6 +61,13 @@
             }
         },
         {
+            "path": "modules/market.deal.js",
+            "runAt":{
+                "onUpdate": "https://screeps.com/a/#!/market/"
+            },
+            "options":{}
+        },
+        {
             "path": "modules/profile.gcl.js",
             "runAt":{
                 "onUpdate": "https://screeps.com/a/#!/profile/" 
