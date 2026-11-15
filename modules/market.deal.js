@@ -27,7 +27,7 @@ module.exports.init = function(){
         document.removeEventListener('input', window.__scMarketDealInput, true);
     }
     window.__scMarketDealInput = function(e){
-        if (!e.target || !e.target.matches || !e.target.matches('app-dlg-resource-orders header .room input')){
+        if (!e.target || !e.target.matches || !e.target.matches('app-dlg-resource-orders header .room input:not(.sc-deal-amount)')){
             return;
         }
         clearTimeout(module.exports.inputTimer);
@@ -163,20 +163,61 @@ module.exports.fetchTerminal = function(room, shard, cb){
     });
 }
 
+// Adds an "Amount:" input right after the native "Target room" input. It
+// copies the native input's Angular style-scoping attributes so it looks the
+// same. The value lives in module.exports.amount so it survives the popup
+// re-rendering its header.
+module.exports.ensureAmountInput = function(roomBox, roomInput){
+    if (roomBox.querySelector('.sc-deal-amount')){
+        return;
+    }
+
+    var wrap = document.createElement('span');
+    wrap.className = 'sc-deal-amount-box';
+    wrap.style.cssText = 'margin-left:10px;white-space:nowrap;';
+    wrap.appendChild(document.createTextNode('Amount:'));
+
+    var amountInput = document.createElement('input');
+    amountInput.type = 'text';
+    amountInput.className = 'sc-deal-amount';
+    amountInput.placeholder = '1000, 5k';
+    amountInput.title = 'Amount to buy/sell. Whole number, optionally with k/M. Capped at the order\'s available amount.';
+    amountInput.value = module.exports.amount || '';
+    amountInput.style.width = '80px';
+
+    for (var i = 0; i < roomInput.attributes.length; i++){
+        var name = roomInput.attributes[i].name;
+        if (name.indexOf('_ngcontent') === 0){
+            amountInput.setAttribute(name, '');
+            wrap.setAttribute(name, '');
+        }
+    }
+
+    amountInput.addEventListener('input', function(){
+        module.exports.amount = amountInput.value;
+    });
+
+    wrap.appendChild(amountInput);
+    roomInput.insertAdjacentElement('afterend', wrap);
+}
+
 module.exports.updateTerminalAmount = function(force){
     var dialog = document.querySelector('app-dlg-resource-orders');
     var roomBox = dialog ? dialog.querySelector('header .room') : null;
-    var input = roomBox ? roomBox.querySelector('input') : null;
+    var input = roomBox ? roomBox.querySelector('input:not(.sc-deal-amount)') : null;
 
     if (!input){
         return;
     }
 
+    module.exports.ensureAmountInput(roomBox, input);
+
     var label = roomBox.querySelector('.sc-terminal-amount');
     if (!label){
         label = document.createElement('span');
         label.className = 'sc-terminal-amount';
-        label.style.cssText = 'margin-left:10px;color:#999;font-size:13px;white-space:nowrap;';
+        // Own line under the inputs: inline it squeezes the "Selling" title.
+        label.style.cssText = 'display:block;text-align:right;margin-top:4px;color:#999;font-size:13px;white-space:nowrap;';
         roomBox.appendChild(label);
     }
 
@@ -297,7 +338,7 @@ module.exports.onDealClick = function(btn){
         return;
     }
 
-    var roomInput = dialog.querySelector('header .room input');
+    var roomInput = dialog.querySelector('header .room input:not(.sc-deal-amount)');
     var room = roomInput ? roomInput.value.trim().toUpperCase() : '';
 
     if (!room){
@@ -325,10 +366,14 @@ module.exports.onDealClick = function(btn){
     var price = parseFloat(priceText.replace(/[^\d.]/g, ''));
 
     var action = btn.dataset.type === 'buy' ? 'Buy' : 'Sell';
-    var answer = prompt(`[Screeps SC] ${action} amount (order ${orderId}, ${shard}, target room ${room}` +
-        (available ? `, max ${available}` : '') + '):', available || '');
+    var amountInput = dialog.querySelector('header .room input.sc-deal-amount');
+    var answer = amountInput ? amountInput.value.trim() : '';
 
-    if (answer === null){
+    if (!answer){
+        alert('[Screeps SC] Enter an amount next to the target room first.');
+        if (amountInput){
+            amountInput.focus();
+        }
         return;
     }
 
@@ -338,12 +383,17 @@ module.exports.onDealClick = function(btn){
         return;
     }
 
+    // Lets one amount be reused across orders of different sizes.
+    var capped = false;
     if (available && amount > available){
-        alert(`[Screeps SC] Amount ${amount} exceeds the available ${available}.`);
-        return;
+        amount = available;
+        capped = true;
     }
 
     var summary = `${action} ${amount.toLocaleString()} on ${shard} into ${room}`;
+    if (capped){
+        summary += ` (capped to the order's available amount)`;
+    }
     if (!isNaN(price)){
         summary += `\nPrice: ${price}\nTotal: ${(price * amount).toLocaleString(undefined, {maximumFractionDigits: 3})} credits`;
     }
