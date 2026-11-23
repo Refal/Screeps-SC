@@ -78,6 +78,7 @@ module.exports.update = function(){
                       <option value="minerals" selected>Minerals</option>
                       <option value="commodities">Commodities</option>
                     </select>
+                    <select id="sc-shard-dropdown" style="border-color: transparent;background: #444;color: #ccc;margin-left:8px;"></select>
                 </div>
                 ${svg}
                 <div id="sc-resource-grid"></div>
@@ -92,6 +93,13 @@ module.exports.update = function(){
                     bodyElement.find('#sc-resource-grid').hide();
                 }
             }
+
+            var shardDropdown = bodyElement.find('#sc-shard-dropdown');
+            var ownedShards = module.exports.getOwnedShards();
+            for (var s = 0; s < ownedShards.length; s++){
+                shardDropdown.append($('<option></option>').val(ownedShards[s]).text(ownedShards[s]));
+            }
+            shardDropdown.val(module.exports.getSelectedShard());
 
             var grid = bodyElement.find('#sc-resource-grid');
 
@@ -171,14 +179,18 @@ module.exports.update = function(){
                 localStorage.setItem('scMarketResourceSet', this.value);
             });
 
-            // The links are built with the shard resolved at panel-build
-            // time and go stale as soon as the user changes the market's own
-            // shard select (which doesn't touch the URL on the overview
-            // page). Re-resolve right before navigation instead of tracking
-            // every possible way the shard could have changed.
+            $('body').off('change.scMarketResources', '#sc-shard-dropdown').on('change.scMarketResources', '#sc-shard-dropdown', function () {
+                localStorage.setItem('scMarketShard', this.value);
+                if (localStorage.getItem('scMarketDropdown') !== "None"){
+                    module.exports.fetchResources();
+                }
+            });
+
+            // Tiles link to the shard whose amounts are shown; resolved at click
+            // time because the shard dropdown can change after the tiles are built.
             $('body').off('mousedown.scMarketResources', '#sc-my-resources a.market-resource')
                      .on('mousedown.scMarketResources', '#sc-my-resources a.market-resource', function(){
-                var shard = module.exports.getMarketShard();
+                var shard = module.exports.getSelectedShard();
                 if (shard){
                     this.href = `https://screeps.com/a/#!/market/all/${shard}/${this.dataset.resource}`;
                 }
@@ -193,7 +205,7 @@ module.exports.update = function(){
             // indefinitely for a shard the user owns no rooms on, and a
             // subsequent fetch for a *working* shard can then hang too. An
             // endless spinner is worse than the amounts staying on the
-            // previous shard until the user re-touches the dropdown below.
+            // previous shard; #sc-shard-dropdown picks the shard explicitly.
         }
 
     });
@@ -211,6 +223,8 @@ module.exports.teardown = function(){
     $(window).off('hashchange.scMarketResources');
     $('body').off('mousedown.scMarketResources', '#sc-my-resources a.market-resource');
     $('body').off('change.scMarketResources', '#sc-set-dropdown');
+    $('body').off('change.scMarketResources', '#sc-dropdown');
+    $('body').off('change.scMarketResources', '#sc-shard-dropdown');
     module.exports.closeSocket();
     $('#sc-my-resources').remove();
 }
@@ -278,8 +292,37 @@ module.exports.getMarketShard = function(){
     return "";
 }
 
+module.exports.getOwnedShards = function(){
+    var owned = [];
+    for (var shardName in module.exports.shards){
+        if (module.exports.shards[shardName] && module.exports.shards[shardName].length){
+            owned.push(shardName);
+        }
+    }
+    return owned;
+}
+
+// Only shards with owned rooms are selectable: a console command sent to a shard
+// without rooms can hang, and a later fetch for an owned shard can then hang too.
+module.exports.getSelectedShard = function(){
+    var owned = module.exports.getOwnedShards();
+    var candidates = [
+        $('#sc-shard-dropdown').val(),
+        localStorage.getItem('scMarketShard'),
+        module.exports.getMarketShard()
+    ];
+
+    for (var i = 0; i < candidates.length; i++){
+        if (candidates[i] && owned.indexOf(candidates[i]) > -1){
+            return candidates[i];
+        }
+    }
+
+    return owned[0] || "";
+}
+
 module.exports.getTabElement = function(resource){
-    var shard = module.exports.getMarketShard();
+    var shard = module.exports.getSelectedShard();
 
     var tabElementText = `<a id="sc-${resource}" data-resource="${resource}" class="market-resource" href="https://screeps.com/a/#!/market/all/${shard}/${resource}" style="background: #333;padding: 8px 10px;margin-top: 3px;display: flex;justify-content: space-between;font-size: 14px;cursor: pointer;text-decoration: none;color: #eee;" onmouseover="this.style.backgroundColor='#444'" onmouseout="this.style.backgroundColor='#333'">
         <div class="resource-name">
@@ -372,26 +415,7 @@ module.exports.fetchResources = function(){
           <use xlink:href="#sc-svg-loading">
         </svg>`);
 
-    // Prefer the shard currently shown in the market (the resources page
-    // is only meaningful for that shard's trades), but only if the user
-    // actually owns rooms there — issuing the command against a shard with
-    // no rooms can leave this hanging forever waiting for console output
-    // that never arrives (verified: even a shard the user DOES own rooms on
-    // can then get stuck once a no-rooms shard has been queried). Falling
-    // back to a known-owned shard avoids ever triggering that.
-    var viewedShard = module.exports.getMarketShard();
-    var shard = viewedShard;
-
-    if (module.exports.shards && !(module.exports.shards[viewedShard] && module.exports.shards[viewedShard].length)){
-        for (var shardName in module.exports.shards){
-            if (module.exports.shards[shardName] && module.exports.shards[shardName].length){
-                shard = shardName;
-                break;
-            }
-        }
-    }
-
-    module.sendConsoleCommand(command, undefined, shard || undefined);
+    module.sendConsoleCommand(command, undefined, module.exports.getSelectedShard() || undefined);
 }
 
 module.exports.listenToConsole = function(){
