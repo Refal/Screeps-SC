@@ -36,6 +36,12 @@
             }
         },
         {
+            "path": "modules/map.bot.rooms.js",
+            "runAt":{
+                "onUpdate": "https://screeps.com/a/#!/map"
+            }
+        },
+        {
             "path": "modules/map.nukes.js",
             "runAt":{
                 "onUpdate": "https://screeps.com/a/#!/map"
