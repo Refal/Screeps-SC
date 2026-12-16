@@ -523,10 +523,7 @@ module.exports.renderBattles = function () {
       (currentShard ? " (" + currentShard + ")" : ""),
   );
 
-  // Sort battles by classification (level) descending
-  var sortedBattles = filteredBattles.sort(
-    (a, b) => b.classification - a.classification,
-  );
+  var sortedBattles = module.exports.sortBattles(filteredBattles, Date.now());
 
   sortedBattles.forEach(function (battle) {
     var color = module.exports.getBattleColor(battle.classification);
@@ -554,6 +551,23 @@ module.exports.renderBattles = function () {
         </div>
         `;
     content.append(card);
+  });
+};
+
+// Day groups count back from now, so a battle of the last 24h sorts above older ones at any level.
+module.exports.sortBattles = function (battles, now) {
+  var dayMs = 24 * 60 * 60 * 1000;
+
+  function daysAgo(battle) {
+    return Math.max(0, Math.floor((now - Date.parse(battle.lastseen)) / dayMs));
+  }
+
+  return battles.slice().sort(function (a, b) {
+    return (
+      daysAgo(a) - daysAgo(b) ||
+      b.classification - a.classification ||
+      Date.parse(b.lastseen) - Date.parse(a.lastseen)
+    );
   });
 };
 
