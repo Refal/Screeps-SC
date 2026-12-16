@@ -13,6 +13,7 @@ module.exports.refreshMs = 600000;
 module.exports.renderMs = 1000;
 module.exports.alpha = 0.3;
 module.exports.prefix = "botroom-";
+module.exports.layerName = "sc-bot-rooms";
 module.exports.defaultShard = "shard3";
 module.exports.siegePath = "siegeCampaigns";
 module.exports.denialPath = "remoteDenial";
@@ -60,9 +61,6 @@ module.exports.init = function () {
 
 module.exports.updateWhenReady = function () {
   if (window.location.href.indexOf("#!/map") === -1) {
-    return;
-  }
-  if (!module.isScopeReady("page-content", "WorldMap", ["WorldMap.sectors"])) {
     return;
   }
   module.exports.update();
@@ -237,20 +235,105 @@ module.exports.makeNode = function (id, category, size, left, top) {
   return node;
 };
 
+module.exports.getCategories = function (shard) {
+  var categories = module.exports.cache[shard];
+  if (!categories) {
+    var failedAt = module.exports.lastFailedAt[shard];
+    if (!failedAt || Date.now() - failedAt >= module.exports.refreshMs) {
+      module.exports.fetchShard(shard);
+    }
+    return undefined;
+  }
+  return categories;
+};
+
+module.exports.getMapElement = function () {
+  return document.querySelector("app-world-map-map");
+};
+
+module.exports.makeVisuals = function (categories) {
+  var visuals = [];
+  categories.forEach(function (category, room) {
+    var rgb = module.exports.colors[category].split(",");
+    var colour = (Number(rgb[0]) << 16) | (Number(rgb[1]) << 8) | Number(rgb[2]);
+    visuals.push({
+      t: "r", n: room, x: 0, y: 0, w: 50, h: 50,
+      s: { fill: colour, opacity: module.exports.alpha },
+    });
+    visuals.push({
+      t: "r", n: room, x: 1, y: 1, w: 48, h: 48,
+      s: { fill: "transparent", stroke: colour, strokeWidth: 2, opacity: 1 },
+    });
+  });
+  return visuals;
+};
+
+module.exports.renderMapLayer = function (element) {
+  var engine = element["@screeps/map"];
+  var visual = engine && engine.getLayer("visual");
+  if (!visual) {
+    return;
+  }
+
+  var shard = module.getCurrentShard() || module.exports.defaultShard;
+  var categories = module.exports.getCategories(shard);
+  var layer = engine.getLayer(module.exports.layerName);
+  if (categories) {
+    module.exports.watchRoomPanel(categories);
+  } else {
+    module.exports.showPanelLine(new Map());
+  }
+
+  if (!layer && !categories) {
+    return;
+  }
+  if (!layer) {
+    layer = new visual.constructor();
+    layer.name = module.exports.layerName;
+    engine.addLayer(layer, true);
+    module.exports.lastPaintKey = false;
+  }
+
+  var paintKey = categories
+    ? "engine|" + shard + "|" + module.exports.cacheVersion[shard]
+    : "engine|" + shard + "|empty";
+  if (paintKey === module.exports.lastPaintKey) {
+    return;
+  }
+
+  module.exports.lastPaintKey = paintKey;
+  layer.clear();
+  var drawn = layer.draw(categories ? module.exports.makeVisuals(categories) : []);
+  if (drawn && typeof drawn.catch === "function") {
+    drawn.catch(function (error) {
+      console.error("Map Bot Rooms: cannot draw map layer", error);
+    });
+  }
+  engine.toggleLayer(module.exports.layerName, true);
+  if (categories) {
+    module.exports.showPanelLine(categories);
+  }
+};
+
 module.exports.update = function () {
+  var element = module.exports.getMapElement();
+  if (element) {
+    module.exports.renderMapLayer(element);
+    return;
+  }
+  if (!module.isScopeReady("page-content", "WorldMap", ["WorldMap.sectors"])) {
+    return;
+  }
+
   module.getScopeData(
     "page-content",
     "WorldMap",
     ["WorldMap.sectors"],
     function (worldMap) {
       var shard = module.getCurrentShard() || module.exports.defaultShard;
-      var categories = module.exports.cache[shard];
-
+      var categories = module.exports.getCategories(shard);
       if (!categories) {
-        var failedAt = module.exports.lastFailedAt[shard];
-        if (!failedAt || Date.now() - failedAt >= module.exports.refreshMs) {
-          module.exports.fetchShard(shard);
-        }
+        module.exports.showPanelLine(new Map());
         return;
       }
 
@@ -397,8 +480,13 @@ module.exports.renderSectors1 = function (worldMap, categories) {
   }
 };
 
+module.exports.getRoomNameElement = function () {
+  return document.getElementsByClassName("room-name ng-binding")[0] ||
+    document.querySelector("app-world-tooltip .__room-name");
+};
+
 module.exports.showPanelLine = function (categories) {
-  var roomElement = document.getElementsByClassName("room-name ng-binding")[0];
+  var roomElement = module.exports.getRoomNameElement();
   if (!roomElement) {
     return;
   }
@@ -421,11 +509,15 @@ module.exports.showPanelLine = function (categories) {
   span.setAttribute("style", "color:#bbb");
   label.appendChild(span);
   div.appendChild(label);
-  roomElement.parentNode.appendChild(div);
+  if (roomElement.classList.contains("__room-name")) {
+    roomElement.after(div);
+  } else {
+    roomElement.parentNode.appendChild(div);
+  }
 };
 
 module.exports.watchRoomPanel = function (categories) {
-  var roomNameElement = document.getElementsByClassName("room-name ng-binding")[0];
+  var roomNameElement = module.exports.getRoomNameElement();
   if (!roomNameElement) {
     return;
   }
@@ -437,9 +529,7 @@ module.exports.watchRoomPanel = function (categories) {
     module.exports.observedElement = roomNameElement;
     module.exports.roomNameObserver = new MutationObserver(function () {
       var current = module.exports.cache[module.getCurrentShard() || module.exports.defaultShard];
-      if (current) {
-        module.exports.showPanelLine(current);
-      }
+      module.exports.showPanelLine(current || new Map());
     });
     module.exports.roomNameObserver.observe(roomNameElement, {
       childList: true,
