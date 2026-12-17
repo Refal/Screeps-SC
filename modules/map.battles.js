@@ -3,6 +3,13 @@ module.exports.refreshTimer = null;
 module.exports.renderTimer = null;
 module.exports.lastZoom = null;
 module.exports.lastLogKey = null;
+module.exports.layerName = "sc-battles";
+module.exports.lastPaintKey = false;
+module.exports.drawingLayer = false;
+module.exports.panelElement = false;
+module.exports.panelObserver = false;
+module.exports.visibleBattles = {};
+module.exports.maxAgeMs = 7 * 24 * 3600 * 1000;
 
 module.exports.init = function () {
   module.exports.fetchBattles();
@@ -20,12 +27,6 @@ module.exports.init = function () {
   // tick is DOM-only (no network) and cheap.
   module.exports.renderTimer = setInterval(function () {
     if (window.location.href.indexOf("#!/map") === -1) {
-      return;
-    }
-    // Check the scope synchronously first: update() -> getScopeData would
-    // otherwise poll for ~5s and then console.error every time the map scope
-    // is not populated yet, which at this cadence means once per second.
-    if (!module.isScopeReady("page-content", "WorldMap", ["WorldMap.sectors"])) {
       return;
     }
     module.exports.update();
@@ -75,6 +76,17 @@ module.exports.fetchBattles = function () {
 };
 
 module.exports.update = function () {
+  var mapElement = module.exports.getMapElement();
+  if (mapElement) {
+    module.exports.renderMapLayer(mapElement);
+    return;
+  }
+  // Check the scope synchronously first: getScopeData would otherwise poll
+  // for ~5s and then console.error. The render timer retries every second.
+  if (!module.isScopeReady("page-content", "WorldMap", ["WorldMap.sectors"])) {
+    return;
+  }
+
   module.getScopeData(
     "page-content",
     "WorldMap",
@@ -134,6 +146,155 @@ module.exports.update = function () {
       }
     },
   );
+};
+
+module.exports.renderMapLayer = function (element) {
+  var engine = element["@screeps/map"];
+  if (!engine || !engine.getLayer("visual")) {
+    return;
+  }
+
+  var shard = module.getCurrentShard() || "shard3";
+  var minSetting = (module.config && module.config.minClassification) || "2";
+  var minLevel = parseInt(minSetting, 10) || 0;
+  var oldest = Date.now() - module.exports.maxAgeMs;
+  var battlesByRoom = {};
+
+  if (minSetting !== "Off") {
+    module.exports.battles.forEach(function (battle) {
+      if (
+        battle.shard === shard &&
+        (parseInt(battle.classification, 10) || 0) >= minLevel &&
+        Date.parse(battle.lastseen) >= oldest
+      ) {
+        battlesByRoom[battle.room] = battle;
+      }
+    });
+  }
+
+  module.exports.visibleBattles = battlesByRoom;
+
+  var rooms = Object.keys(battlesByRoom).sort();
+  var paintKey = shard + "|" + rooms.map(function (room) {
+    return room + ":" + battlesByRoom[room].classification;
+  }).join(",");
+
+  module.exports.paintLayer(engine, paintKey, rooms.map(function (room) {
+    var color = module.exports.getBattleColor(battlesByRoom[room].classification);
+    return {
+      t: "c", n: room, x: 41, y: 9,
+      s: {
+        radius: 5, fill: parseInt(color.slice(1), 16),
+        stroke: 0x000001, strokeWidth: 1, opacity: 1,
+      },
+    };
+  }));
+  module.exports.watchRoomPanel();
+};
+
+module.exports.getPanelText = function (roomName) {
+  var battle = module.exports.visibleBattles[roomName];
+  if (!battle) {
+    return "";
+  }
+
+  var participants = module.exports.getBattleParticipants(battle);
+  var hours = Math.floor((Date.now() - Date.parse(battle.lastseen)) / 3600000);
+  var age = hours < 1 ? "under 1h ago" : hours < 48 ? hours + "h ago" : Math.floor(hours / 24) + "d ago";
+  return "lvl " + battle.classification + ", " + participants.attackers +
+    " \u2192 " + participants.defenders + ", " + age;
+};
+
+module.exports.getMapElement = function () {
+  return document.querySelector("app-world-map-map");
+};
+
+module.exports.paintLayer = function (engine, paintKey, visuals) {
+  var layer = engine.getLayer(module.exports.layerName);
+  if (!layer) {
+    if (!visuals.length) {
+      return;
+    }
+    layer = new (engine.getLayer("visual").constructor)();
+    layer.name = module.exports.layerName;
+    engine.addLayer(layer, true);
+    module.exports.lastPaintKey = false;
+    module.exports.drawingLayer = false;
+  }
+
+  // draw() adds its shapes asynchronously, so a clear() during a pending draw
+  // would leave that draw's shapes behind. The next tick repaints instead.
+  if (module.exports.drawingLayer || paintKey === module.exports.lastPaintKey) {
+    return;
+  }
+
+  module.exports.lastPaintKey = paintKey;
+  module.exports.drawingLayer = layer;
+  layer.clear();
+  Promise.resolve(layer.draw(visuals))
+    .catch(function (error) {
+      console.error("Map Battles: cannot draw map layer", error);
+    })
+    .then(function () {
+      if (module.exports.drawingLayer === layer) {
+        module.exports.drawingLayer = false;
+      }
+    });
+  engine.toggleLayer(module.exports.layerName, true);
+};
+
+module.exports.showPanelLine = function () {
+  var roomElement = document.querySelector("app-world-tooltip .__room-name");
+  if (!roomElement) {
+    return;
+  }
+
+  var roomName = roomElement.innerText.replace("Room", "").trim();
+  var text = module.exports.getPanelText(roomName) || "";
+  var panel = document.getElementById("sc-panel-battle");
+
+  if (panel && panel.parentNode === roomElement.parentNode && panel.dataset.text === text) {
+    return;
+  }
+  if (panel) {
+    panel.remove();
+  }
+  if (!text) {
+    return;
+  }
+
+  var div = document.createElement("div");
+  div.id = "sc-panel-battle";
+  div.dataset.text = text;
+  var label = document.createElement("label");
+  label.innerText = "Battle: ";
+  var span = document.createElement("span");
+  span.innerText = text;
+  span.setAttribute("style", "color:#bbb");
+  label.appendChild(span);
+  div.appendChild(label);
+  roomElement.after(div);
+};
+
+module.exports.watchRoomPanel = function () {
+  var roomNameElement = document.querySelector("app-world-tooltip .__room-name");
+
+  if (roomNameElement && module.exports.panelElement !== roomNameElement) {
+    if (module.exports.panelObserver) {
+      module.exports.panelObserver.disconnect();
+    }
+    module.exports.panelElement = roomNameElement;
+    module.exports.panelObserver = new MutationObserver(function () {
+      module.exports.showPanelLine();
+    });
+    module.exports.panelObserver.observe(roomNameElement, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+  }
+
+  module.exports.showPanelLine();
 };
 
 module.exports.renderZoom3 = function (battlesByRoom) {

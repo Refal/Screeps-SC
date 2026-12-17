@@ -1,14 +1,48 @@
 module.exports.colors = [];
 
-module.exports.init = function () {
-  var url;
+module.exports.layerName = "sc-alliances";
+module.exports.lastPaintKey = false;
+module.exports.drawingLayer = false;
+module.exports.panelElement = false;
+module.exports.panelObserver = false;
+module.exports.renderTimer = false;
+module.exports.byShard = {};
+module.exports.requestedAt = {};
+module.exports.retryMs = 60000;
+module.exports.alliances = {};
+module.exports.userToAlliance = {};
+module.exports.visibleAlliances = {};
 
-  var shard = module.getCurrentShard();
-  if (!shard) {
-    shard = "shard3";
+module.exports.init = function () {
+  module.exports.renderTimer = setInterval(function () {
+    if (window.location.href.indexOf("#!/map") === -1) {
+      return;
+    }
+    module.exports.update();
+  }, 1000);
+
+  module.exports.update();
+};
+
+// Returns true once the alliances of the shard are loaded and selected.
+module.exports.selectShard = function (shard) {
+  var loaded = module.exports.byShard[shard];
+  if (loaded) {
+    module.exports.alliances = loaded.alliances;
+    module.exports.userToAlliance = loaded.userToAlliance;
+    return true;
   }
 
-  url = `https://www.leagueofautomatednations.com/map/${shard}/alliances.js`;
+  var requestedAt = module.exports.requestedAt[shard];
+  if (!requestedAt || Date.now() - requestedAt >= module.exports.retryMs) {
+    module.exports.requestedAt[shard] = Date.now();
+    module.exports.fetchShard(shard);
+  }
+  return false;
+};
+
+module.exports.fetchShard = function (shard) {
+  var url = `https://www.leagueofautomatednations.com/map/${shard}/alliances.js`;
 
   module.dispatchEvent({ event: "xhttp", url: url }, function (response) {
     if (!response.data) {
@@ -16,22 +50,23 @@ module.exports.init = function () {
       return;
     }
 
+    var alliances;
     try {
-      module.exports.alliances = JSON.parse(response.data);
+      alliances = JSON.parse(response.data);
     } catch (e) {
       console.error("Error parsing alliances data:", e);
       return;
     }
 
-    module.exports.userToAlliance = {};
+    var userToAlliance = {};
     var usedColors = {};
 
-    for (var alliance in module.exports.alliances) {
-      var members = module.exports.alliances[alliance].members;
+    for (var alliance in alliances) {
+      var members = alliances[alliance].members;
       for (var member in members) {
         var memberName = members[member];
 
-        module.exports.userToAlliance[memberName] = alliance;
+        userToAlliance[memberName] = alliance;
       }
 
       // Generate unique color based on alliance name
@@ -54,17 +89,191 @@ module.exports.init = function () {
         offset += 54321; // Shift hash to find next available color
       }
 
-      module.exports.alliances[alliance].color = color;
+      alliances[alliance].color = color;
     }
 
-    console.log("Alliances loaded:", Object.keys(module.exports.alliances));
-    console.log("User to Alliance mapping:", module.exports.userToAlliance);
+    console.log("Alliances loaded:", Object.keys(alliances));
+    console.log("User to Alliance mapping:", userToAlliance);
 
+    module.exports.byShard[shard] = { alliances: alliances, userToAlliance: userToAlliance };
     module.exports.update();
   });
 };
 
 module.exports.update = function () {
+  var mapElement = module.exports.getMapElement();
+  var shardLoaded = module.exports.selectShard(module.getCurrentShard() || "shard3");
+
+  if (mapElement) {
+    module.exports.renderMapLayer(mapElement, shardLoaded);
+    return;
+  }
+
+  var oldMapReady = module.isScopeReady("page-content", "WorldMap", [
+    "WorldMap.displayOptions.layer",
+    "WorldMap.roomUsers",
+    "WorldMap.sectors",
+    "WorldMap.roomStats",
+  ]);
+  if (shardLoaded && oldMapReady) {
+    module.exports.updateOldMap();
+  }
+};
+
+module.exports.renderMapLayer = function (element, shardLoaded) {
+  var engine = element["@screeps/map"];
+  if (!engine || !engine.getLayer("visual")) {
+    return;
+  }
+
+  // Holds only the rooms loaded so far and grows as the map is panned.
+  var stats = engine._roomsSrv && engine._roomsSrv.stats;
+  var allianceByRoom = {};
+  if (shardLoaded && stats && typeof stats.forEach === "function") {
+    stats.forEach(function (stat, room) {
+      // Level 0 is a reservation, not an owned room.
+      if (!stat || !stat.own || !(stat.own.level > 0)) {
+        return;
+      }
+      var alliance = module.exports.userToAlliance[stat.own.username];
+      if (alliance) {
+        allianceByRoom[room] = alliance;
+      }
+    });
+  }
+
+  module.exports.visibleAlliances = allianceByRoom;
+
+  var visuals = [];
+  var keys = [];
+  Object.keys(allianceByRoom).sort().forEach(function (room) {
+    var alliance = allianceByRoom[room];
+    var color = module.exports.getFrameColor(module.exports.alliances[alliance].color);
+    var fontSize = Math.min(10, 60 / alliance.length);
+    keys.push(room + ":" + alliance);
+    visuals.push({
+      t: "r", n: room, x: 5, y: 5, w: 40, h: 40,
+      s: { fill: "transparent", stroke: color, strokeWidth: 2, opacity: 1 },
+    });
+    visuals.push({
+      t: "t", n: room, x: 25, y: 40, text: alliance,
+      s: { color: color, align: "center", font: fontSize, fontSize: fontSize, stroke: 0x000001, strokeWidth: 1.5 },
+    });
+  });
+
+  var shard = module.getCurrentShard() || "shard3";
+  module.exports.paintLayer(engine, shard + "|" + keys.join(","), visuals);
+  module.exports.watchRoomPanel();
+};
+
+// Alliance colours come from a name hash and can be too dark for the map.
+module.exports.getFrameColor = function (hex) {
+  var rgb = module.exports.hexToRgb(hex) || { r: 255, g: 255, b: 255 };
+  var scale = 255 / Math.max(rgb.r, rgb.g, rgb.b, 1);
+  var channels = [rgb.r, rgb.g, rgb.b].map(function (value) {
+    return Math.round(80 + (value * scale * 175) / 255);
+  });
+  return (channels[0] << 16) | (channels[1] << 8) | channels[2];
+};
+
+module.exports.getPanelText = function (roomName) {
+  var alliance = module.exports.visibleAlliances[roomName];
+  return alliance ? module.exports.alliances[alliance].name || alliance : "";
+};
+
+module.exports.getMapElement = function () {
+  return document.querySelector("app-world-map-map");
+};
+
+module.exports.paintLayer = function (engine, paintKey, visuals) {
+  var layer = engine.getLayer(module.exports.layerName);
+  if (!layer) {
+    if (!visuals.length) {
+      return;
+    }
+    layer = new (engine.getLayer("visual").constructor)();
+    layer.name = module.exports.layerName;
+    engine.addLayer(layer, true);
+    module.exports.lastPaintKey = false;
+    module.exports.drawingLayer = false;
+  }
+
+  // draw() adds its shapes asynchronously, so a clear() during a pending draw
+  // would leave that draw's shapes behind. The next tick repaints instead.
+  if (module.exports.drawingLayer || paintKey === module.exports.lastPaintKey) {
+    return;
+  }
+
+  module.exports.lastPaintKey = paintKey;
+  module.exports.drawingLayer = layer;
+  layer.clear();
+  Promise.resolve(layer.draw(visuals))
+    .catch(function (error) {
+      console.error("Map Alliance: cannot draw map layer", error);
+    })
+    .then(function () {
+      if (module.exports.drawingLayer === layer) {
+        module.exports.drawingLayer = false;
+      }
+    });
+  engine.toggleLayer(module.exports.layerName, true);
+};
+
+module.exports.showPanelLine = function () {
+  var roomElement = document.querySelector("app-world-tooltip .__room-name");
+  if (!roomElement) {
+    return;
+  }
+
+  var roomName = roomElement.innerText.replace("Room", "").trim();
+  var text = module.exports.getPanelText(roomName) || "";
+  var panel = document.getElementById("sc-panel-alliance");
+
+  if (panel && panel.parentNode === roomElement.parentNode && panel.dataset.text === text) {
+    return;
+  }
+  if (panel) {
+    panel.remove();
+  }
+  if (!text) {
+    return;
+  }
+
+  var div = document.createElement("div");
+  div.id = "sc-panel-alliance";
+  div.dataset.text = text;
+  var label = document.createElement("label");
+  label.innerText = "Alliance: ";
+  var span = document.createElement("span");
+  span.innerText = text;
+  span.setAttribute("style", "color:#bbb");
+  label.appendChild(span);
+  div.appendChild(label);
+  roomElement.after(div);
+};
+
+module.exports.watchRoomPanel = function () {
+  var roomNameElement = document.querySelector("app-world-tooltip .__room-name");
+
+  if (roomNameElement && module.exports.panelElement !== roomNameElement) {
+    if (module.exports.panelObserver) {
+      module.exports.panelObserver.disconnect();
+    }
+    module.exports.panelElement = roomNameElement;
+    module.exports.panelObserver = new MutationObserver(function () {
+      module.exports.showPanelLine();
+    });
+    module.exports.panelObserver.observe(roomNameElement, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+  }
+
+  module.exports.showPanelLine();
+};
+
+module.exports.updateOldMap = function () {
   module.getScopeData(
     "page-content",
     "WorldMap",

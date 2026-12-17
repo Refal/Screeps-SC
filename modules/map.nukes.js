@@ -3,6 +3,12 @@ module.exports.refreshTimer = null;
 module.exports.renderTimer = null;
 module.exports.lastZoom = null;
 module.exports.lastLogKey = null;
+module.exports.layerName = "sc-nukes";
+module.exports.lastPaintKey = false;
+module.exports.drawingLayer = false;
+module.exports.panelElement = false;
+module.exports.panelObserver = false;
+module.exports.visibleNukes = {};
 
 // Sets up (once per tab, idempotently) a cache + a single implementation of
 // the tick/color/link helpers shared with modules/world.battle.radar.js, so
@@ -134,12 +140,6 @@ module.exports.init = function () {
     if (window.location.href.indexOf("#!/map") === -1) {
       return;
     }
-    // Check the scope synchronously first: update() -> getScopeData would
-    // otherwise poll for ~5s and then console.error every time the map scope
-    // is not populated yet, which at this cadence means once per second.
-    if (!module.isScopeReady("page-content", "WorldMap", ["WorldMap.sectors"])) {
-      return;
-    }
     module.exports.update();
   }, 1000);
 };
@@ -210,6 +210,17 @@ module.exports.update = function () {
   // with no relation to whichever shard fetchNukes last fetched a tick for.
   // fetchCurrentTick's own cache makes this a no-op fetch when already fresh.
   module.exports.fetchCurrentTick(shard, function (currentTick) {
+    var mapElement = module.exports.getMapElement();
+    if (mapElement) {
+      module.exports.renderMapLayer(mapElement, currentTick);
+      return;
+    }
+    // Check the scope synchronously first: getScopeData would otherwise poll
+    // for ~5s and then console.error. The render timer retries every second.
+    if (!module.isScopeReady("page-content", "WorldMap", ["WorldMap.sectors"])) {
+      return;
+    }
+
     module.getScopeData(
       "page-content",
       "WorldMap",
@@ -260,6 +271,159 @@ module.exports.update = function () {
       },
     );
   });
+};
+
+module.exports.renderMapLayer = function (element, currentTick) {
+  var engine = element["@screeps/map"];
+  if (!engine || !engine.getLayer("visual")) {
+    return;
+  }
+
+  var shard = module.getCurrentShard() || "shard3";
+  var nukesByRoom = {};
+  module.exports.nukes.forEach(function (nuke) {
+    if (nuke.shard !== shard || (currentTick !== undefined && nuke.landTime <= currentTick)) {
+      return;
+    }
+    var entry = nukesByRoom[nuke.room];
+    if (!entry) {
+      nukesByRoom[nuke.room] = { soonest: nuke, count: 1 };
+      return;
+    }
+    entry.count++;
+    if (nuke.landTime < entry.soonest.landTime) {
+      entry.soonest = nuke;
+    }
+  });
+
+  module.exports.visibleNukes = nukesByRoom;
+
+  var visuals = [];
+  var keys = [];
+  Object.keys(nukesByRoom).sort().forEach(function (room) {
+    var entry = nukesByRoom[room];
+    var color = module.exports.getNukeColor(module.exports.getTicksRemaining(entry.soonest));
+    var fill = parseInt(color.slice(1), 16);
+    keys.push(room + ":" + entry.count + ":" + color);
+    // U+FE0E asks for the plain glyph; the emoji one ignores the text colour.
+    visuals.push({
+      t: "t", n: room, x: 11, y: 15, text: "\u2622\uFE0E",
+      s: { color: fill, align: "center", font: 14, fontSize: 14, stroke: 0x000001, strokeWidth: 1.5 },
+    });
+    if (entry.count > 1) {
+      visuals.push({
+        t: "t", n: room, x: 26, y: 14, text: "\u00d7" + entry.count,
+        s: { color: fill, align: "center", font: 10, fontSize: 10, stroke: 0x000001, strokeWidth: 1.5 },
+      });
+    }
+  });
+
+  module.exports.paintLayer(engine, shard + "|" + keys.join(","), visuals);
+  module.exports.watchRoomPanel();
+};
+
+module.exports.getPanelText = function (roomName) {
+  var entry = module.exports.visibleNukes[roomName];
+  if (!entry) {
+    return "";
+  }
+
+  var ticks = module.exports.getTicksRemaining(entry.soonest);
+  var landing = ticks === undefined ? "lands at tick " + entry.soonest.landTime : ticks + " ticks";
+  return landing + ", from " + entry.soonest.launchRoom +
+    (entry.count > 1 ? " (" + entry.count + " incoming)" : "");
+};
+
+module.exports.getMapElement = function () {
+  return document.querySelector("app-world-map-map");
+};
+
+module.exports.paintLayer = function (engine, paintKey, visuals) {
+  var layer = engine.getLayer(module.exports.layerName);
+  if (!layer) {
+    if (!visuals.length) {
+      return;
+    }
+    layer = new (engine.getLayer("visual").constructor)();
+    layer.name = module.exports.layerName;
+    engine.addLayer(layer, true);
+    module.exports.lastPaintKey = false;
+    module.exports.drawingLayer = false;
+  }
+
+  // draw() adds its shapes asynchronously, so a clear() during a pending draw
+  // would leave that draw's shapes behind. The next tick repaints instead.
+  if (module.exports.drawingLayer || paintKey === module.exports.lastPaintKey) {
+    return;
+  }
+
+  module.exports.lastPaintKey = paintKey;
+  module.exports.drawingLayer = layer;
+  layer.clear();
+  Promise.resolve(layer.draw(visuals))
+    .catch(function (error) {
+      console.error("Map Nukes: cannot draw map layer", error);
+    })
+    .then(function () {
+      if (module.exports.drawingLayer === layer) {
+        module.exports.drawingLayer = false;
+      }
+    });
+  engine.toggleLayer(module.exports.layerName, true);
+};
+
+module.exports.showPanelLine = function () {
+  var roomElement = document.querySelector("app-world-tooltip .__room-name");
+  if (!roomElement) {
+    return;
+  }
+
+  var roomName = roomElement.innerText.replace("Room", "").trim();
+  var text = module.exports.getPanelText(roomName) || "";
+  var panel = document.getElementById("sc-panel-nuke");
+
+  if (panel && panel.parentNode === roomElement.parentNode && panel.dataset.text === text) {
+    return;
+  }
+  if (panel) {
+    panel.remove();
+  }
+  if (!text) {
+    return;
+  }
+
+  var div = document.createElement("div");
+  div.id = "sc-panel-nuke";
+  div.dataset.text = text;
+  var label = document.createElement("label");
+  label.innerText = "Nuke: ";
+  var span = document.createElement("span");
+  span.innerText = text;
+  span.setAttribute("style", "color:#bbb");
+  label.appendChild(span);
+  div.appendChild(label);
+  roomElement.after(div);
+};
+
+module.exports.watchRoomPanel = function () {
+  var roomNameElement = document.querySelector("app-world-tooltip .__room-name");
+
+  if (roomNameElement && module.exports.panelElement !== roomNameElement) {
+    if (module.exports.panelObserver) {
+      module.exports.panelObserver.disconnect();
+    }
+    module.exports.panelElement = roomNameElement;
+    module.exports.panelObserver = new MutationObserver(function () {
+      module.exports.showPanelLine();
+    });
+    module.exports.panelObserver.observe(roomNameElement, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+  }
+
+  module.exports.showPanelLine();
 };
 
 module.exports.renderZoom3 = function (nukesByRoom) {
